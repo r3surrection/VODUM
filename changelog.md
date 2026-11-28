@@ -117,4 +117,8 @@ Security & Reliability
 - Updated the Docker image to Python 3.14 (Debian trixie) and the Python dependencies pytz 2026.6, python-dateutil 4.0, croniter 7.0 and Playwright 1.65. Default task schedules are unaffected by the croniter 7 changes; a schedule edited by hand that starts a step at a field's maximum (such as `59/15`) now means that single value.
 - Fixed trusted reverse-proxy header handling under Waitress, preserving VODUM's proxy validation and HTTPS/client-address detection.
 - Improved Plex session termination verification to avoid treating malformed or incomplete responses as successful termination.
+Fork only (r3surrection/VODUM, not part of upstream)
+- Dashboard API: read-only JSON API under /api/dashboard/v1 (health, users, users/<id>, expiring, requests, servers, tasks, stats) plus POST users/<id>/gift, using the shared gift logic. "Open" requests are pending_approval, approved, queued, checking and submitting. Details: docs/dashboard-api.md.
+- Dashboard API admin page (menu VODUM > Dashboard API) with an on/off switch and database-backed API keys (stored as hashes, shown once); the VODUM_DASHBOARD_API_KEY environment variable still works.
+- GHCR image workflow for the fork/main deploy branch.
 These changes are currently listed as unreleased. Production deployment and validation are not implied.

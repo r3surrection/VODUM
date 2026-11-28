@@ -176,7 +176,7 @@ STUB_ENDPOINTS = (
     "dashboard", "users_list", "monitoring_page", "servers_list", "subscriptions",
     "communications_page", "collections_page", "migrations_page", "backup_page",
     "settings_page", "portal_settings_page", "logs_page", "tasks_page", "about_page",
-    "logout", "login", "set_language",
+    "logout", "login", "set_language", "server_configuration_compliance",
 )
 
 
