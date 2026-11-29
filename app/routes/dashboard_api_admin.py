@@ -14,7 +14,12 @@ from core import dashboard_api_keys as api_keys
 from core.auth_principal import admin_required
 from web.helpers import add_log, get_db
 
-ENDPOINTS = ("health", "users", "users/<id>", "expiring", "requests", "servers", "tasks", "stats")
+ENDPOINTS = (
+    "health", "users", "users/<id>", "expiring", "requests", "servers", "tasks", "stats",
+    "monitoring/overview", "monitoring/live", "monitoring/activity", "monitoring/heatmap",
+    "monitoring/top", "monitoring/locations", "monitoring/usage-risk", "monitoring/events",
+    "monitoring/artwork/<id>",
+)
 WRITE_ENDPOINTS = ("users/<id>/gift",)
 
 dashboard_api_admin_bp = Blueprint("dashboard_api_admin", __name__, url_prefix="/settings/dashboard-api")

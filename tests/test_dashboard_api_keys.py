@@ -287,3 +287,4 @@ def test_page_names_endpoints_and_header(admin):
     html = admin.get("/settings/dashboard-api").get_data(as_text=True)
     assert "X-Api-Key" in html
     assert "GET /api/dashboard/v1/health" in html and "POST /api/dashboard/v1/users/&lt;id&gt;/gift" in html
+    assert "GET /api/dashboard/v1/monitoring/overview" in html and "GET /api/dashboard/v1/monitoring/artwork/&lt;id&gt;" in html
