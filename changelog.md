@@ -1,6 +1,8 @@
 Changelog
 Unreleased — November 28, 2026
 
+Monitoring API
+- The dashboard monitoring endpoints (overview, activity, heatmap, top, locations) now aggregate in the database instead of loading every play into memory. Results are unchanged; `range=all` is several times faster and no longer blocks the web workers. Results for 180 days, 365 days and all are cached for one hour, and identical requests share one computation.
 Servers
 - After adding a server, the confirmation now says "Server added" with the detected type (Plex, Jellyfin, Sonarr, Radarr, Seerr) and mentions synchronization only when one actually starts (Plex and Jellyfin).
 Collections
