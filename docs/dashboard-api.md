@@ -251,7 +251,7 @@ Chaque réponse contient `computed_at` (UTC, ISO 8601).
 **Calcul.** Aucun recalcul lourd à la requête. `usage-risk` lit uniquement l'instantané précalculé
 (`ready: false` et liste vide tant que le worker ne l'a pas produit pour cette période ; `all` utilise 365 jours).
 `live` lit les sessions des 5 dernières minutes et les mesures de ressources déjà stockées. Les autres vues
-font une requête bornée sur l'historique, mise en cache en mémoire (5 min) ; `computed_at` est l'heure de ce calcul.
+agrègent l'historique en SQL (déduplication, plafonnement au `duration`, seaux en heure de Berlin) ; seul `peak_concurrent` est calculé en Python, une fois par période. Les résultats sont mis en cache en mémoire : 5 min, 1 h pour `180d`, `365d` et `all`. Un verrou par clé évite les calculs parallèles identiques. `computed_at` est l'heure de ce calcul.
 Les jours sont découpés en heure d'Europe/Berlin. Un intervalle encore en cours, ou une première semaine qui
 commence avant la fenêtre, a `partial: true`. `change_pct` vaut `null` sans période précédente (`all`)
 ou si la valeur précédente est 0. Les lectures sont dédupliquées (même serveur, utilisateur, média, minute de début).

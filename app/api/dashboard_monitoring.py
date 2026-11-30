@@ -9,8 +9,9 @@ Nothing here recomputes statistics from scratch on the request path:
 * ``live`` reads the current ``media_sessions`` rows (a handful) and the
   stored server resource samples.
 * The history views (``overview``, ``activity``, ``heatmap``, ``top``,
-  ``locations``, ``events``) run one bounded, read-only query over the history
-  window and keep the result in a short in-process cache (``CACHE_TTL``).
+  ``locations``) are aggregated by SQLite (see "data" below) and cached in the process:
+  ``CACHE_TTL`` for short ranges, ``LONG_CACHE_TTL`` for 180d/365d/all, one build per key at a time.
+  ``events`` runs one bounded query and uses the short cache.
   ``computed_at`` of each block is the time that result was built.
 
 No IP address, mail address, token or server URL is ever part of a response.
@@ -36,8 +37,9 @@ RANGES = {"7d": 7, "30d": 30, "180d": 180, "365d": 365, "all": None}
 DEFAULT_RANGE = "7d"
 WEEK_FROM_DAYS = 180          # day buckets up to 30d, ISO-week buckets (KW) from 6 months
 LIVE_WINDOW_SECONDS = 300
-CACHE_TTL = 300
-MAX_ROWS = 500_000
+CACHE_TTL = 300               # short ranges (7d, 30d) and the non-history views
+LONG_CACHE_TTL = 3600         # 180d, 365d, all: the data hardly moves, the computation is the cost
+LONG_RANGES = ("180d", "365d", "all")
 MAX_GEO_IPS = 300
 WEEKDAYS = ("Mo", "Di", "Mi", "Do", "Fr", "Sa", "So")
 RISK_LEVELS = {"low": "niedrig", "medium": "mittel", "high": "hoch"}
@@ -49,21 +51,44 @@ _IP_RE = re.compile(
     r"|(?:\b(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{0,4}\b)")
 _cache: dict = {}
 _cache_lock = threading.Lock()
+_build_locks: dict = {}
 
 
 # ------------------------------------------------------------------ helpers
-def _cached(key, builder):
-    now = time.monotonic()
+def _ttl(range_key):
+    return LONG_CACHE_TTL if range_key in LONG_RANGES else CACHE_TTL
+
+
+def _key_lock(key):
     with _cache_lock:
+        lock = _build_locks.get(key)
+        if lock is None:
+            lock = _build_locks[key] = threading.Lock()
+        return lock
+
+
+def _cached(key, builder, ttl=CACHE_TTL):
+    """Cache ``builder()`` for ``ttl`` seconds; concurrent callers of one key wait for a single build."""
+    def fresh():
         hit = _cache.get(key)
-        if hit and now - hit[0] < CACHE_TTL:
+        if hit and time.monotonic() - hit[0] < ttl:
             return hit[1]
-    value = builder()
-    value["computed_at"] = _iso(_now())
     with _cache_lock:
-        if len(_cache) > 64:
-            _cache.clear()
-        _cache[key] = (now, value)
+        value = fresh()
+    if value is not None:
+        return value
+    with _key_lock(key):                    # one build per key, other keys stay independent
+        with _cache_lock:
+            value = fresh()
+        if value is not None:
+            return value
+        started = time.monotonic()
+        value = builder()
+        value["computed_at"] = _iso(_now())
+        with _cache_lock:
+            if len(_cache) > 64:
+                _cache.clear()
+            _cache[key] = (started, value)
     return value
 
 
@@ -179,51 +204,71 @@ def _bucket_index(buckets):
 
 
 # ------------------------------------------------------------------ data
+# All statistics are aggregated by SQLite. The "plays" CTE below is the one definition of what a play is:
+# one row per (server, user, media_key, start minute) -- the longest watch wins -- with watch_ms capped at
+# duration_ms. ``started_at`` is a fixed-width UTC string ("YYYY-MM-DD HH:MM:SS"), so plain string
+# comparisons on it are correct and can use the time index.
+_WS = "char(32, 9, 10, 11, 12, 13, 28, 29, 30, 31, 133, 160)"   # what Python str.strip() removes (ASCII/NBSP part)
+_KIND_SQL = (f"CASE WHEN LOWER(TRIM(COALESCE(media_type, ''), {_WS})) = 'track' THEN 'music' "
+             f"WHEN TRIM(COALESCE(grandparent_title, ''), {_WS}) <> '' THEN 'series' "
+             f"WHEN LOWER(TRIM(COALESCE(media_type, ''), {_WS})) IN ('movie', 'film', 'video') THEN 'movie' "
+             "ELSE 'other' END")
+
+
+def _berlin_offset_sql(column, first_year, last_year):
+    """SQL expression: the datetime() modifier that turns the UTC ``column`` into Europe/Berlin wall time."""
+    parts = []
+    for year in range(first_year, last_year + 1):
+        begin = f"{year}-03-{_last_sunday(year, 3).day:02d} 01:00:00"
+        finish = f"{year}-10-{_last_sunday(year, 10).day:02d} 01:00:00"
+        parts.append(f"WHEN {column} >= '{begin}' AND {column} < '{finish}' THEN '+2 hours'")
+    return "(CASE " + " ".join(parts) + " ELSE '+1 hours' END)"
+
+
+def _plays_cte(start_utc, end_utc):
+    """(SQL "WITH ... plays AS (...)", params); ``plays`` has one row per distinct play of the window.
+
+    ``started_at`` is stored as fixed-width UTC text ('YYYY-MM-DD HH:MM:SS'), so the plain string comparison in
+    the WHERE clause is exact and can use ``idx_msh_time``; rows with another format are not expected.
+    """
+    sql = f"""
+        WITH base AS (
+            SELECT h.id, h.server_id, s.name AS server_name, h.media_user_id, h.media_key, h.media_type, h.title,
+                   h.grandparent_title, h.started_at, h.stopped_at, h.ip,
+                   COALESCE(CASE WHEN vu.id IS NOT NULL THEN 'u' || vu.id END,
+                            CASE WHEN mu.id IS NOT NULL THEN 'a' || mu.id END,
+                            'x:' || COALESCE(h.external_user_id, '')) AS user_key,
+                   COALESCE(NULLIF(TRIM(vu.username), ''), NULLIF(TRIM(mu.username), ''),
+                            NULLIF(TRIM(h.external_user_id), '')) AS user_name,
+                   CASE WHEN COALESCE(h.duration_ms, 0) > 0 AND COALESCE(h.watch_ms, 0) > h.duration_ms
+                        THEN h.duration_ms ELSE COALESCE(h.watch_ms, 0) END AS watch
+            FROM media_session_history h
+            JOIN servers s ON s.id = h.server_id
+            LEFT JOIN media_users mu ON mu.id = h.media_user_id
+            LEFT JOIN vodum_users vu ON vu.id = mu.vodum_user_id
+            WHERE h.started_at >= ? AND h.started_at < ?
+        ), ranked AS (
+            SELECT base.*, ROW_NUMBER() OVER (
+                       PARTITION BY server_id, media_user_id, media_key, substr(started_at, 1, 16)
+                       ORDER BY watch DESC, started_at, id) AS rn
+            FROM base
+        ), plays AS (SELECT * FROM ranked WHERE rn = 1)
+    """
+    return sql, [_sql_ts(start_utc), _sql_ts(end_utc)]
+
+
+def _bucket_sql(range_key, start_utc, end_utc):
+    """SQL expression: local (Berlin) day of ``started_at`` -- or the Monday of its week for week buckets."""
+    offset = _berlin_offset_sql("started_at", start_utc.year, end_utc.year)
+    if (RANGES[range_key] or 10 ** 6) >= WEEK_FROM_DAYS:
+        return (f"date(started_at, {offset}, "
+                f"'-' || ((CAST(strftime('%w', started_at, {offset}) AS INTEGER) + 6) % 7) || ' days')")
+    return f"date(started_at, {offset})"
+
+
 @isolated_read_operation
-def _load_plays(db, start_utc, end_utc):
-    """Distinct plays that started inside [start_utc, end_utc)."""
-    rows = db.query(
-        """
-        SELECT h.id, h.server_id, s.name AS server_name, h.media_user_id, h.media_key, h.media_type,
-               h.title, h.grandparent_title, h.started_at, h.stopped_at, h.watch_ms, h.duration_ms, h.ip,
-               h.was_transcode,
-               COALESCE(CASE WHEN vu.id IS NOT NULL THEN 'u' || vu.id END,
-                        CASE WHEN mu.id IS NOT NULL THEN 'a' || mu.id END,
-                        'x:' || COALESCE(h.external_user_id, '')) AS user_key,
-               COALESCE(NULLIF(TRIM(vu.username), ''), NULLIF(TRIM(mu.username), ''),
-                        NULLIF(TRIM(h.external_user_id), '')) AS user_name
-        FROM media_session_history h
-        JOIN servers s ON s.id = h.server_id
-        LEFT JOIN media_users mu ON mu.id = h.media_user_id
-        LEFT JOIN vodum_users vu ON vu.id = mu.vodum_user_id
-        WHERE datetime(h.started_at) >= datetime(?) AND datetime(h.started_at) < datetime(?)
-        ORDER BY h.started_at
-        LIMIT ?
-        """,
-        (_sql_ts(start_utc), _sql_ts(end_utc), MAX_ROWS),
-    )
-    plays = {}
-    for row in rows or []:
-        started = _parse(row["started_at"])
-        if started is None:
-            continue
-        stopped = _parse(row["stopped_at"]) or started
-        watch = int(row["watch_ms"] or 0)
-        duration = int(row["duration_ms"] or 0)
-        if duration > 0:
-            watch = min(watch, duration)
-        key = (row["server_id"], row["media_user_id"], row["media_key"], started.strftime("%Y-%m-%d %H:%M"))
-        play = {
-            "id": row["id"], "server": row["server_name"], "user_key": row["user_key"],
-            "user": _person(row["user_name"], "unbekannt"), "title": row["title"],
-            "series": (row["grandparent_title"] or "").strip() or None,
-            "kind": _media_kind(row["media_type"], row["grandparent_title"]),
-            "started": started, "stopped": max(stopped, started), "watch_ms": watch,
-            "ip": row["ip"], "media_key": row["media_key"], "server_id": row["server_id"],
-        }
-        if key not in plays or play["watch_ms"] > plays[key]["watch_ms"]:
-            plays[key] = play
-    return list(plays.values())
+def _select(db, sql, params):
+    return db.query(sql, params)
 
 
 @isolated_read_operation
@@ -233,62 +278,82 @@ def _first_day(db):
     return _berlin(parsed).date() if parsed else None
 
 
-def _period_plays(range_key):
-    """(plays in the range, plays in the previous period or None, window dict)."""
-    db = get_db()
+def _period(range_key):
+    """Window of a range: (window dict, start_utc, end_utc, previous start_utc or None)."""
     today = _berlin(_now()).date()
-    first = _first_day(db) if RANGES[range_key] is None else None
+    first = _first_day(get_db()) if RANGES[range_key] is None else None
     start, end, prev_start, prev_end = _window(range_key, today, first)
     start_utc = _berlin_midnight_utc(start)
     end_utc = _berlin_midnight_utc(end + timedelta(days=1))
-    current = _load_plays(db, start_utc, end_utc)
-    previous = None
-    if prev_start is not None:
-        previous = _load_plays(db, _berlin_midnight_utc(prev_start), start_utc)
-    return current, previous, {"start": start, "end": end, "prev_start": prev_start, "prev_end": prev_end}
+    prev_utc = _berlin_midnight_utc(prev_start) if prev_start is not None else None
+    return ({"start": start, "end": end, "prev_start": prev_start, "prev_end": prev_end}, start_utc, end_utc,
+            prev_utc)
 
 
-def _peak_concurrent(plays, buckets_of=None):
-    """Highest number of overlapping plays (overall, or per bucket via ``buckets_of``)."""
+def _sweep(spans, slot_of=None):
+    """Highest number of overlapping plays (overall, and per bucket of the play start via ``slot_of``).
+
+    ``spans`` are (start_ms, end_ms, bucket anchor) tuples; the end is already max(stop, start + watch).
+    This is the one statistic SQL cannot express, so it runs here -- once per period.
+    """
+    # events are packed into one integer each (time, end-before-start, span index): sorting plain ints is
+    # several times faster than sorting tuples, which matters for six-figure play counts
+    count = len(spans)
     events = []
-    for play in plays:
-        end = max(play["stopped"], play["started"] + timedelta(milliseconds=play["watch_ms"]))
-        events.append((play["started"], 1, play))
-        events.append((end, -1, play))
-    events.sort(key=lambda item: (item[0], item[1]))
+    for index, (started, ended, _anchor) in enumerate(spans):
+        events.append(((started << 1 | 1) * count + index))
+        events.append(((ended << 1) * count + index))
+    events.sort()
     running, peak, per_bucket = 0, 0, {}
-    for moment, delta, play in events:
-        running += delta
-        if delta == 1:
+    for packed in events:
+        moment, index = divmod(packed, count)
+        if moment & 1:
+            running += 1
             peak = max(peak, running)
-            if buckets_of is not None:
-                slot = buckets_of(moment)
+            if slot_of is not None:
+                slot = slot_of(spans[index][2])
                 per_bucket[slot] = max(per_bucket.get(slot, 0), running)
+        else:
+            running -= 1
     return peak, per_bucket
 
 
-def _metrics(plays, buckets_of=None, n_buckets=0):
-    users = {p["user_key"] for p in plays}
-    watch_ms = sum(p["watch_ms"] for p in plays)
-    peak, per_bucket = _peak_concurrent(plays, buckets_of)
-    series = {name: [0] * n_buckets for name in ("active_users", "sessions", "watch_hours", "avg_session_minutes",
-                                                  "peak_concurrent")}
-    if buckets_of is not None:
-        grouped = {}
-        for play in plays:
-            grouped.setdefault(buckets_of(play["started"]), []).append(play)
-        for slot, items in grouped.items():
-            ms = sum(p["watch_ms"] for p in items)
-            series["active_users"][slot] = len({p["user_key"] for p in items})
-            series["sessions"][slot] = len(items)
-            series["watch_hours"][slot] = round(ms / 3_600_000, 1)
-            series["avg_session_minutes"][slot] = round(ms / len(items) / 60_000, 1)
-            series["peak_concurrent"][slot] = per_bucket.get(slot, 0)
-    return {
-        "active_users": len(users), "sessions": len(plays), "watch_hours": round(watch_ms / 3_600_000, 1),
-        "avg_session_minutes": round(watch_ms / len(plays) / 60_000, 1) if plays else 0.0,
-        "peak_concurrent": peak,
-    }, series
+def _spans(start_utc, end_utc, bucket=None):
+    cte, params = _plays_cte(start_utc, end_utc)
+    started = "CAST(strftime('%s', started_at) AS INTEGER) * 1000"
+    stopped = "COALESCE(CAST(strftime('%s', stopped_at) AS INTEGER) * 1000, 0)"
+    rows = _select(get_db(), cte + f"""
+        SELECT {started} AS s, MAX({stopped}, {started} + watch) AS e, {bucket or 'NULL'} AS b FROM plays""", params)
+    return [(r["s"], r["e"], r["b"]) for r in rows]
+
+
+def _slot_lookup(buckets):
+    index = _bucket_index(buckets)
+    last = len(buckets) - 1
+    cache = {}
+
+    def slot_of(anchor):
+        slot = cache.get(anchor)
+        if slot is None:
+            slot = cache[anchor] = index.get(date.fromisoformat(anchor), last)
+        return slot
+    return slot_of
+
+
+def _metric_values(users, sessions, watch_ms, peak):
+    return {"active_users": users, "sessions": sessions, "watch_hours": round(watch_ms / 3_600_000, 1),
+            "avg_session_minutes": round(watch_ms / sessions / 60_000, 1) if sessions else 0.0,
+            "peak_concurrent": peak}
+
+
+def _totals(start_utc, end_utc):
+    """Period totals without buckets (used for the previous period)."""
+    cte, params = _plays_cte(start_utc, end_utc)
+    row = _select(get_db(), cte + """
+        SELECT COUNT(*) AS sessions, COUNT(DISTINCT user_key) AS users, COALESCE(SUM(watch), 0) AS ms
+        FROM plays""", params)[0]
+    peak, _ = _sweep(_spans(start_utc, end_utc))
+    return _metric_values(row["users"], row["sessions"], row["ms"], peak)
 
 
 def _change_pct(current, previous):
@@ -302,102 +367,167 @@ def _share(value, leader):
 
 
 # ------------------------------------------------------------------ overview
+def _build_overview(range_key):
+    win, start_utc, end_utc, prev_utc = _period(range_key)
+    buckets = _buckets(range_key, win["start"], win["end"])
+    slot_of = _slot_lookup(buckets)
+    count = len(buckets)
+    bucket = _bucket_sql(range_key, start_utc, end_utc)
+    cte, params = _plays_cte(start_utc, end_utc)
+    # one row per (bucket, user): distinct users and the sums follow from these rows
+    rows = _select(get_db(), cte + f"""
+        SELECT {bucket} AS b, user_key, COUNT(*) AS sessions, SUM(watch) AS ms FROM plays
+        GROUP BY b, user_key""", params)
+    users_in = [set() for _ in range(count)]
+    sessions = [0] * count
+    watch = [0] * count
+    all_users = set()
+    for row in rows:
+        slot = slot_of(row["b"])
+        users_in[slot].add(row["user_key"])
+        all_users.add(row["user_key"])
+        sessions[slot] += row["sessions"]
+        watch[slot] += row["ms"]
+    peak, per_bucket = _sweep(_spans(start_utc, end_utc, bucket), slot_of)
+    now_metrics = _metric_values(len(all_users), sum(sessions), sum(watch), peak)
+    spark = {name: [0] * count for name in now_metrics}
+    for slot in range(count):
+        if sessions[slot]:
+            point = _metric_values(len(users_in[slot]), sessions[slot], watch[slot], per_bucket.get(slot, 0))
+            for name in spark:
+                spark[name][slot] = point[name]
+    prev_metrics = _totals(prev_utc, start_utc) if prev_utc is not None else None
+    metrics = {}
+    for name, value in now_metrics.items():
+        before = prev_metrics[name] if prev_metrics else None
+        metrics[name] = {"value": value, "previous": before, "change_pct": _change_pct(value, before),
+                         "sparkline": spark[name]}
+    return {
+        "range": range_key, "granularity": "week" if buckets and buckets[0]["key"][4:6] == "-W" else "day",
+        "partial": any(b["partial"] for b in buckets),
+        "period": {"from": win["start"].isoformat(), "to": win["end"].isoformat(),
+                   "previous_from": win["prev_start"].isoformat() if win["prev_start"] else None,
+                   "previous_to": win["prev_end"].isoformat() if win["prev_end"] else None},
+        "sparkline_labels": [b["label"] for b in buckets],
+        "metrics": metrics,
+    }
+
+
 @dashboard_api.get("/monitoring/overview")
 def monitoring_overview():
     range_key = _range_arg()
-
-    def build():
-        current, previous, win = _period_plays(range_key)
-        buckets = _buckets(range_key, win["start"], win["end"])
-        index = _bucket_index(buckets)
-        to_slot = lambda moment: index.get(_berlin(moment).date(), len(buckets) - 1)  # noqa: E731
-        now_metrics, spark = _metrics(current, to_slot, len(buckets))
-        prev_metrics = _metrics(previous)[0] if previous is not None else None
-        metrics = {}
-        for name, value in now_metrics.items():
-            before = prev_metrics[name] if prev_metrics else None
-            metrics[name] = {"value": value, "previous": before, "change_pct": _change_pct(value, before),
-                             "sparkline": spark[name]}
-        return {
-            "range": range_key, "granularity": "week" if buckets and buckets[0]["key"][4:6] == "-W" else "day",
-            "partial": any(b["partial"] for b in buckets),
-            "period": {"from": win["start"].isoformat(), "to": win["end"].isoformat(),
-                       "previous_from": win["prev_start"].isoformat() if win["prev_start"] else None,
-                       "previous_to": win["prev_end"].isoformat() if win["prev_end"] else None},
-            "sparkline_labels": [b["label"] for b in buckets],
-            "metrics": metrics,
-        }
-
-    return _json(_cached(("overview", range_key), build))
+    return _json(_cached(("overview", range_key), lambda: _build_overview(range_key), _ttl(range_key)))
 
 
 # ------------------------------------------------------------------ activity
+def _build_activity(range_key):
+    win, start_utc, end_utc, _prev = _period(range_key)
+    buckets = _buckets(range_key, win["start"], win["end"])
+    slot_of = _slot_lookup(buckets)
+    cte, params = _plays_cte(start_utc, end_utc)
+    cells = _select(get_db(), cte + f"""
+        SELECT {_bucket_sql(range_key, start_utc, end_utc)} AS b, server_name, {_KIND_SQL} AS kind,
+               COUNT(*) AS sessions, SUM(watch) AS ms
+        FROM plays GROUP BY b, server_name, kind""", params)
+    rows = [{"key": b["key"], "label": b["label"], "start": b["start"].isoformat(),
+             "partial": b["partial"], "sessions": 0, "watch_ms": 0, "by_server": {}, "by_media_type": {}}
+            for b in buckets]
+    servers, kinds = set(), set()
+    for cell in cells:
+        row = rows[slot_of(cell["b"])]
+        row["sessions"] += cell["sessions"]
+        row["watch_ms"] += cell["ms"]
+        servers.add(cell["server_name"])
+        kinds.add(cell["kind"])
+        for group, name in (("by_server", cell["server_name"]), ("by_media_type", cell["kind"])):
+            entry = row[group].setdefault(name, {"sessions": 0, "watch_ms": 0})
+            entry["sessions"] += cell["sessions"]
+            entry["watch_ms"] += cell["ms"]
+    for row in rows:
+        row["watch_hours"] = round(row.pop("watch_ms") / 3_600_000, 2)
+        for group in ("by_server", "by_media_type"):
+            row[group] = [{"name": name, "sessions": entry["sessions"],
+                           "watch_hours": round(entry["watch_ms"] / 3_600_000, 2)}
+                          for name, entry in sorted(row[group].items())]
+    return {"range": range_key, "granularity": "week" if rows and "-W" in rows[0]["key"] else "day",
+            "partial": any(r["partial"] for r in rows), "buckets": rows,
+            "servers": sorted(servers), "media_types": sorted(kinds)}
+
+
 @dashboard_api.get("/monitoring/activity")
 def monitoring_activity():
     range_key = _range_arg()
-
-    def build():
-        current, _previous, win = _period_plays(range_key)
-        buckets = _buckets(range_key, win["start"], win["end"])
-        index = _bucket_index(buckets)
-        rows = [{"key": b["key"], "label": b["label"], "start": b["start"].isoformat(),
-                 "partial": b["partial"], "sessions": 0, "watch_hours": 0.0, "by_server": {}, "by_media_type": {}}
-                for b in buckets]
-        for play in current:
-            row = rows[index.get(_berlin(play["started"]).date(), len(rows) - 1)]
-            hours = play["watch_ms"] / 3_600_000
-            row["sessions"] += 1
-            row["watch_hours"] += hours
-            for group, name in (("by_server", play["server"]), ("by_media_type", play["kind"])):
-                cell = row[group].setdefault(name, {"sessions": 0, "watch_hours": 0.0})
-                cell["sessions"] += 1
-                cell["watch_hours"] += hours
-        for row in rows:
-            row["watch_hours"] = round(row["watch_hours"], 2)
-            for group in ("by_server", "by_media_type"):
-                row[group] = [{"name": name, "sessions": cell["sessions"], "watch_hours": round(cell["watch_hours"], 2)}
-                              for name, cell in sorted(row[group].items())]
-        return {"range": range_key, "granularity": "week" if rows and "-W" in rows[0]["key"] else "day",
-                "partial": any(r["partial"] for r in rows), "buckets": rows,
-                "servers": sorted({p["server"] for p in current}),
-                "media_types": sorted({p["kind"] for p in current})}
-
-    return _json(_cached(("activity", range_key), build))
+    return _json(_cached(("activity", range_key), lambda: _build_activity(range_key), _ttl(range_key)))
 
 
 # ------------------------------------------------------------------ heatmap
+def _build_heatmap(range_key):
+    _win, start_utc, end_utc, _prev = _period(range_key)
+    cte, params = _plays_cte(start_utc, end_utc)
+    local = f"datetime(started_at, {_berlin_offset_sql('started_at', start_utc.year, end_utc.year)})"
+    rows = _select(get_db(), cte + f"""
+        SELECT (CAST(strftime('%w', {local}) AS INTEGER) + 6) % 7 AS wd,
+               CAST(strftime('%H', {local}) AS INTEGER) AS hr, COUNT(*) AS n
+        FROM plays GROUP BY wd, hr""", params)
+    grid = [[0] * 24 for _ in range(7)]
+    for row in rows:
+        grid[row["wd"]][row["hr"]] += row["n"]
+    nonzero = sorted(v for row in grid for v in row if v)
+    cells, best = [], None
+    for weekday in range(7):
+        for hour in range(24):
+            count = grid[weekday][hour]
+            if count:
+                # quantile level 1..4 among the non-zero cells
+                level = 1 + min(3, bisect.bisect_left(nonzero, count) * 4 // len(nonzero))
+            else:
+                level = 0
+            cells.append({"weekday": weekday, "weekday_label": WEEKDAYS[weekday], "hour": hour,
+                          "count": count, "level": level})
+            if count and (best is None or count > best["count"]):
+                best = {"weekday": weekday, "hour": hour, "count": count}
+    return {"range": range_key, "timezone": "Europe/Berlin", "weekdays": list(WEEKDAYS), "cells": cells,
+            "max_cell": best,
+            "peak_label": f"Meist: {WEEKDAYS[best['weekday']]} {best['hour']} Uhr" if best else None}
+
+
 @dashboard_api.get("/monitoring/heatmap")
 def monitoring_heatmap():
     range_key = _range_arg()
-
-    def build():
-        current, _previous, _win = _period_plays(range_key)
-        grid = [[0] * 24 for _ in range(7)]
-        for play in current:
-            local = _berlin(play["started"])
-            grid[local.weekday()][local.hour] += 1
-        nonzero = sorted(v for row in grid for v in row if v)
-        cells, best = [], None
-        for weekday in range(7):
-            for hour in range(24):
-                count = grid[weekday][hour]
-                if count:
-                    # quantile level 1..4 among the non-zero cells
-                    level = 1 + min(3, bisect.bisect_left(nonzero, count) * 4 // len(nonzero))
-                else:
-                    level = 0
-                cells.append({"weekday": weekday, "weekday_label": WEEKDAYS[weekday], "hour": hour,
-                              "count": count, "level": level})
-                if count and (best is None or count > best["count"]):
-                    best = {"weekday": weekday, "hour": hour, "count": count}
-        return {"range": range_key, "timezone": "Europe/Berlin", "weekdays": list(WEEKDAYS), "cells": cells,
-                "max_cell": best,
-                "peak_label": f"Meist: {WEEKDAYS[best['weekday']]} {best['hour']} Uhr" if best else None}
-
-    return _json(_cached(("heatmap", range_key), build))
+    return _json(_cached(("heatmap", range_key), lambda: _build_heatmap(range_key), _ttl(range_key)))
 
 
 # ------------------------------------------------------------------ top
+_NEWEST = "MAX(started_at || printf('%012d', 999999999999 - id))"   # newest play, lowest id on ties
+_TOP_SQL = {
+    # kind: (WHERE on plays, GROUP BY key, display name, newest play)
+    "users": ("1", "user_key", "MAX(user_name)", "NULL"),
+    "series": (f"{_KIND_SQL} = 'series'", f"TRIM(grandparent_title, {_WS})", f"TRIM(grandparent_title, {_WS})",
+               _NEWEST),
+    "movies": (f"{_KIND_SQL} = 'movie'", "COALESCE(NULLIF(title, ''), '?')", "COALESCE(NULLIF(title, ''), '?')",
+               _NEWEST),
+}
+
+
+def _build_top_groups(range_key, kind):
+    """Every group of ``kind`` ranked; the endpoint cuts the list at ``limit``."""
+    _win, start_utc, end_utc, _prev = _period(range_key)
+    cte, params = _plays_cte(start_utc, end_utc)
+    where, key, name, newest = _TOP_SQL[kind]
+    rows = _select(get_db(), cte + f"""
+        SELECT {name} AS name, COUNT(*) AS plays, SUM(watch) AS ms, COUNT(DISTINCT user_key) AS users,
+               {newest} AS newest
+        FROM plays WHERE {where} GROUP BY {key}""", params)
+    groups = []
+    for row in rows:
+        label = _person(row["name"], "unbekannt") if kind == "users" else row["name"]
+        image = f"h{999999999999 - int(row['newest'][-12:])}" if row["newest"] else None
+        groups.append({"name": _safe_text(label) or "?", "plays": row["plays"], "ms": row["ms"],
+                       "users": row["users"], "image": image})
+    groups.sort(key=lambda g: (-g["ms"], -g["plays"], g["name"]))
+    return {"groups": groups}
+
+
 @dashboard_api.get("/monitoring/top")
 def monitoring_top():
     range_key = _range_arg()
@@ -405,36 +535,14 @@ def monitoring_top():
     if kind not in TOP_KINDS:
         return _bad_request("kind must be one of: " + ", ".join(TOP_KINDS))
     limit = _int_arg("limit", 10, 1, 50)
-
-    def build():
-        current, _previous, _win = _period_plays(range_key)
-        groups = {}
-        for play in current:
-            if kind == "users":
-                name, key = play["user"], play["user_key"]
-            elif kind == "series":
-                if play["kind"] != "series":
-                    continue
-                name = key = play["series"]
-            else:
-                if play["kind"] != "movie":
-                    continue
-                name = key = play["title"] or "?"
-            group = groups.setdefault(key, {"name": _safe_text(name) or "?", "plays": 0, "ms": 0, "users": set(),
-                                            "image": None, "last": None})
-            group["plays"] += 1
-            group["ms"] += play["watch_ms"]
-            group["users"].add(play["user_key"])
-            if kind != "users" and (group["last"] is None or play["started"] > group["last"]):
-                group["last"], group["image"] = play["started"], f"h{play['id']}"
-        ranked = sorted(groups.values(), key=lambda g: (-g["ms"], -g["plays"], g["name"]))[:limit]
-        leader = ranked[0]["ms"] if ranked else 0
-        items = [{"rank": position, "name": g["name"], "plays": g["plays"], "hours": round(g["ms"] / 3_600_000, 1),
-                  "users": len(g["users"]), "share_pct": _share(g["ms"], leader), "image_id": g["image"]}
-                 for position, g in enumerate(ranked, 1)]
-        return {"range": range_key, "kind": kind, "limit": limit, "items": items}
-
-    return _json(_cached(("top", range_key, kind, limit), build))
+    base = _cached(("top", range_key, kind), lambda: _build_top_groups(range_key, kind), _ttl(range_key))
+    ranked = base["groups"][:limit]
+    leader = ranked[0]["ms"] if ranked else 0
+    items = [{"rank": position, "name": g["name"], "plays": g["plays"], "hours": round(g["ms"] / 3_600_000, 1),
+              "users": g["users"], "share_pct": _share(g["ms"], leader), "image_id": g["image"]}
+             for position, g in enumerate(ranked, 1)]
+    return _json({"range": range_key, "kind": kind, "limit": limit, "items": items,
+                  "computed_at": base["computed_at"]})
 
 
 # ------------------------------------------------------------------ geo
@@ -575,37 +683,43 @@ def monitoring_live():
 
 
 # ------------------------------------------------------------------ locations
+def _build_locations(range_key):
+    _win, start_utc, end_utc, _prev = _period(range_key)
+    cte, params = _plays_cte(start_utc, end_utc)
+    rows = _select(get_db(), cte + """
+        SELECT ip, user_key, COUNT(*) AS n FROM plays WHERE ip IS NOT NULL AND ip <> ''
+        GROUP BY ip, user_key""", params)
+    counts = {}
+    for row in rows:
+        counts[row["ip"]] = counts.get(row["ip"], 0) + row["n"]
+    top_ips = [ip for ip, _n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:MAX_GEO_IPS]]
+    geo = _geo_for(top_ips)
+    from core.monitoring.ip_location import parse_stream_ip
+
+    def place_of(ip):
+        parsed = parse_stream_ip(ip) if ip else None
+        return _city(geo.get(str(parsed))) if parsed is not None else None
+    cities = {}
+    places = {}
+    for row in rows:
+        if row["ip"] not in places:
+            places[row["ip"]] = place_of(row["ip"])
+        place = places[row["ip"]]
+        if place is None:
+            continue
+        cell = cities.setdefault(place[:2], {"city": place[0], "country": place[1], "lat": place[2],
+                                             "lon": place[3], "users": set(), "sessions": 0, "live": False})
+        cell["users"].add(row["user_key"])
+        cell["sessions"] += row["n"]
+    return {"range": range_key, "cities": cities}
+
+
 @dashboard_api.get("/monitoring/locations")
 def monitoring_locations():
     range_key = _range_arg()
     now = _now()
     live_ips = {r["ip"] for r in _live_rows(get_db(), now - timedelta(seconds=LIVE_WINDOW_SECONDS)) if r["ip"]}
-
-    def build():
-        current, _previous, _win = _period_plays(range_key)
-        counts = {}
-        for play in current:
-            if play["ip"]:
-                counts[play["ip"]] = counts.get(play["ip"], 0) + 1
-        top_ips = [ip for ip, _n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:MAX_GEO_IPS]]
-        geo = _geo_for(top_ips)
-        from core.monitoring.ip_location import parse_stream_ip
-
-        def place_of(ip):
-            parsed = parse_stream_ip(ip) if ip else None
-            return _city(geo.get(str(parsed))) if parsed is not None else None
-        cities = {}
-        for play in current:
-            place = place_of(play["ip"])
-            if place is None:
-                continue
-            cell = cities.setdefault(place[:2], {"city": place[0], "country": place[1], "lat": place[2],
-                                                 "lon": place[3], "users": set(), "sessions": 0, "live": False})
-            cell["users"].add(play["user_key"])
-            cell["sessions"] += 1
-        return {"range": range_key, "cities": cities}
-
-    base = _cached(("locations", range_key), build)
+    base = _cached(("locations", range_key), lambda: _build_locations(range_key), _ttl(range_key))
     live_places = {p[:2] for p in (_city(g) for g in _geo_for(live_ips).values()) if p}
     items = [{"city": c["city"], "country": c["country"], "lat": c["lat"], "lon": c["lon"],
               "users": len(c["users"]), "sessions": c["sessions"],
@@ -613,6 +727,7 @@ def monitoring_locations():
              for c in base["cities"].values()]
     items.sort(key=lambda c: (-c["sessions"], c["city"]))
     return _json({"range": range_key, "computed_at": base["computed_at"], "locations": items})
+
 
 
 # ------------------------------------------------------------------ usage risk
