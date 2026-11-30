@@ -208,7 +208,9 @@ def _bucket_index(buckets):
 # one row per (server, user, media_key, start minute) -- the longest watch wins -- with watch_ms capped at
 # duration_ms. ``started_at`` is a fixed-width UTC string ("YYYY-MM-DD HH:MM:SS"), so plain string
 # comparisons on it are correct and can use the time index.
-_WS = "char(32, 9, 10, 11, 12, 13, 28, 29, 30, 31, 133, 160)"   # what Python str.strip() removes (ASCII/NBSP part)
+# every code point Python's str.strip() removes (all Unicode whitespace: NBSP, em space, line separator ...),
+# so SQL TRIM and the former Python strip() classify identically (all of them lie in the BMP)
+_WS = "char(" + ", ".join(str(c) for c in range(0x10000) if chr(c).isspace()) + ")"
 _KIND_SQL = (f"CASE WHEN LOWER(TRIM(COALESCE(media_type, ''), {_WS})) = 'track' THEN 'music' "
              f"WHEN TRIM(COALESCE(grandparent_title, ''), {_WS}) <> '' THEN 'series' "
              f"WHEN LOWER(TRIM(COALESCE(media_type, ''), {_WS})) IN ('movie', 'film', 'video') THEN 'movie' "

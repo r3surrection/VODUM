@@ -46,15 +46,30 @@ def _plays():
     for sec, w in ((5, 1_000_000), (40, 3_000_000), (41, 3_000_000)):
         rows.append((1, 1, "dup", "movie", "Dup", None, f"{now:%Y-%m-%d} 00:10:{sec:02d}",
                      f"{now:%Y-%m-%d} 00:50:00", 4_000_000, w, "203.0.113.5"))
-    # around the DST switches of the last years (UTC 01:00 last Sunday of March / October)
+    # Unicode whitespace around media type / series (Python strip() and SQL TRIM must classify alike)
+    odd = (("track ", None), ("	track ", None), ("movie ", None), ("movie", "  	"),
+           ("episode", "Spaced Show "), ("episode", " Spaced Show"), ("episode", "Spaced Show"),
+           ("episode", " "), ("video", None), ("FILM　", None))
+    for i, (mtype, series) in enumerate(odd):
+        moment = now - timedelta(days=3, minutes=7 * i)
+        rows.append((1, 1 + i % 3, f"ws{i}", mtype, f"Spacey {i % 3}", series, moment.strftime("%Y-%m-%d %H:%M:%S"),
+                     (moment + timedelta(milliseconds=600_000)).strftime("%Y-%m-%d %H:%M:%S"), 900_000, 600_000,
+                     "203.0.113.5"))
+    # Berlin plays around both DST switches (UTC 01:00 on the last Sunday of March / October) and around
+    # Berlin midnight, which moves between 22:00 and 23:00 UTC; stopped_at always matches watch_ms
     for year in (now.year - 1, now.year):
         for month in (3, 10):
-            day = max(d for d in range(25, 32) if datetime(year, month, d).weekday() == 6)
-            for hour, minute in ((0, 59), (1, 0), (1, 1), (22, 59), (23, 30)):
-                rows.append((1, 2, f"dst{year}{month}{hour}", "movie", f"DST {year}-{month}", None,
-                             f"{year}-{month:02d}-{day:02d} {hour:02d}:{minute:02d}:00",
-                             f"{year}-{month:02d}-{day:02d} {hour:02d}:{minute:02d}:30", 1_000_000, 500_000,
-                             "198.51.100.7"))
+            sunday = max(d for d in range(25, 32) if datetime(year, month, d).weekday() == 6)
+            for offset in (-1, 0, 1):
+                day = datetime(year, month, sunday) + timedelta(days=offset)
+                for hour, minute in ((0, 30), (0, 59), (1, 0), (1, 1), (1, 30), (21, 59), (22, 0), (22, 59),
+                                     (23, 0), (23, 30)):
+                    moment = day.replace(hour=hour, minute=minute)
+                    watch = 1_800_000 if (hour, minute) == (0, 59) else 500_000   # one play spans the switch
+                    rows.append((1, 2, f"dst{moment:%Y%m%d%H%M}", "movie", f"DST {year}-{month}", None,
+                                 f"{moment:%Y-%m-%d %H:%M:%S}",
+                                 f"{moment + timedelta(milliseconds=watch):%Y-%m-%d %H:%M:%S}", 1_800_000, watch,
+                                 "198.51.100.7"))
     return rows
 
 
@@ -128,6 +143,25 @@ def test_locations_equal_reference(client, range_key):
                        for c in base_data["cities"].values()))
     got = _call(client, f"/monitoring/locations?range={range_key}")
     assert sorted((c["city"], c["country"], c["users"], c["sessions"]) for c in got["locations"]) == expected
+
+
+def test_dst_and_whitespace_rows_are_really_in_the_data(client):
+    """Guards the fixture: the edge cases must be inside the compared windows."""
+    rows = sqlite3.connect(client.config["DATABASE"]).execute(
+        "SELECT started_at, stopped_at, watch_ms FROM media_session_history WHERE media_key LIKE 'dst%'").fetchall()
+    assert len(rows) >= 100
+    for started, stopped, watch in rows:
+        delta = datetime.fromisoformat(stopped) - datetime.fromisoformat(started)
+        assert delta == timedelta(milliseconds=watch)
+    in_all = _call(client, "/monitoring/activity?range=all")
+    assert sum(b["sessions"] for b in in_all["buckets"]) >= len(rows)
+
+
+def test_whitespace_kinds_match_reference(client):
+    with client.test_request_context():
+        expected = legacy.activity("30d")
+    got = _call(client, "/monitoring/activity?range=30d")
+    assert got["media_types"] == expected["media_types"] and "music" in got["media_types"]
 
 
 # ------------------------------------------------------------------ cache behaviour
